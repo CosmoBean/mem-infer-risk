@@ -34,15 +34,21 @@ def load_run(run: Path) -> pd.DataFrame:
             d[c] = np.nan
     d["mode"] = d["mode"].fillna("")
     pert = d.family.str.startswith("perturb")
+    rec = d.family.str.startswith("record")
+    d.loc[rec, "k"] = -1
     d["curve"] = d.family
     d.loc[pert, "curve"] = d.loc[pert].apply(
         lambda r: f"{r.family}-{r['mode']}" + ("" if r.family == "perturb-all" else f"-k{int(r.k)}"), axis=1)
-    rnd = d[d.family == "perturb-random"]  # random draws -> one row per (k, mode, strength)
-    if not rnd.empty:
-        num = [c for c in d.select_dtypes("number").columns if c not in ("strength", "k")]
-        agg = rnd.groupby(["curve", "family", "mode", "strength", "k"], as_index=False)[num].mean()
-        agg["name"] = agg.apply(lambda r: f"random(mean)_k{int(r.k)}_{r['mode']}{r.strength:g}", axis=1)
-        d = pd.concat([d[d.family != "perturb-random"], agg], ignore_index=True)
+    d.loc[rec, "curve"] = d.loc[rec].apply(lambda r: f"{r.family}-{r['mode']}", axis=1)
+    num = [c for c in d.select_dtypes("number").columns if c not in ("strength", "k")]
+    for fam, fmt_name in [("perturb-random", lambda r: f"random(mean)_k{int(r.k)}_{r['mode']}{r.strength:g}"),
+                          ("record-random", lambda r: f"rec-random(mean)_{r['mode']}"
+                                            f"{(1 / r.strength if r['mode'] == 'clip' else r.strength):g}")]:
+        rnd = d[d.family == fam]  # random draws -> one row per (k, mode, strength)
+        if not rnd.empty:
+            agg = rnd.groupby(["curve", "family", "mode", "strength", "k"], as_index=False)[num].mean()
+            agg["name"] = agg.apply(fmt_name, axis=1)
+            d = pd.concat([d[d.family != fam], agg], ignore_index=True)
     return d
 
 
@@ -171,6 +177,55 @@ def pareto(d: pd.DataFrame, title: str, path: Path, k: int, mode="noise"):
     plt.close(fig)
 
 
+def pareto_records(d: pd.DataFrame, title: str, path: Path, mode: str):
+    fig, axes = plt.subplots(1, 2, figsize=(12, 5.4), sharey=True)
+    none = base_rows(d).iloc[0]
+    a, b = axes
+    style(a, f"Which records to protect ({mode})")
+    draw(a, curve_rows(d, f"record-model-{mode}"), C1, "predicted-vulnerable", direct=False)
+    draw(a, curve_rows(d, f"record-random-{mode}"), C2, "random (same share)", direct=False)
+    draw(a, curve_rows(d, f"record-pos-{mode}"), C3, "all positives", direct=False)
+    draw(a, curve_rows(d, f"record-all-{mode}"), GRAY, "all records", marker="s", direct=False)
+    style(b, "Record-targeted protection vs standard defenses")
+    draw(b, curve_rows(d, f"record-model-{mode}"), C1, "predicted-vulnerable")
+    draw(b, curve_rows(d, "l2"), C2, "L2 weight decay")
+    draw(b, curve_rows(d, "fewer-epochs"), C3, "training epochs", dy=11)
+    draw(b, curve_rows(d, "dpsgd"), GRAY, "DP-SGD", marker="s")
+    for ax in axes:
+        ax.scatter([none.util_auc], [none[ATTACK]], color=INK, s=55, zorder=5)
+        ax.annotate("base model", (none.util_auc, none[ATTACK]), xytext=(6, 6), textcoords="offset points",
+                    fontsize=8, color=INK)
+        ax.legend(frameon=False, fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=4)
+    fig.suptitle(title, x=0.01, ha="left", fontsize=12, color=INK)
+    fig.tight_layout()
+    fig.savefig(path, dpi=160, facecolor=SURFACE)
+    plt.close(fig)
+
+
+def cost_to_reach(d: pd.DataFrame, curves: list[str], target: float, groups: list[str]) -> pd.DataFrame:
+    """For each defense curve, the most accurate setting whose attack TPR@1% is at or below
+    `target`, and its task AUROC change vs the base model, overall and per group."""
+    none = base_rows(d).iloc[0]
+    rows = []
+    for c in curves:
+        cr = curve_rows(d, c)
+        ok = cr[cr[ATTACK] <= target]
+        r = {"defense": c}
+        if ok.empty:
+            r["setting"] = "not reached"
+        else:
+            best = ok.loc[ok.util_auc.idxmax()]
+            r["setting"] = best["name"]
+            r["attack TPR@1%"] = round(best[ATTACK], 3)
+            r["ΔAUROC overall"] = round(best.util_auc - none.util_auc, 3)
+            for g in groups:
+                col = f"util_auc[{g}]"
+                if col in best:
+                    r[f"Δ {g}"] = round(best[col] - none[col], 3)
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
 # ---------------------------------------------------------------------------------------
 def group_values(d, attr):
     return sorted({c.split("=", 1)[1][:-1] for c in d.columns
@@ -227,7 +282,38 @@ def report(runs: list[Path], out: Path):
                   fmt(matched(d, ref, others)), ""]
             pareto(d, f"{title}: privacy vs utility", out / f"pareto_k{k}_{mode}.png", k, mode)
 
+    rmodes = sorted(m for m in d.loc[d.family.str.startswith("record"), "mode"].unique() if m)
+    rec_curves = []
+    for mode in rmodes:
+        p = d[d.family.str.startswith("record") & (d["mode"] == mode)].sort_values(["curve", "strength"])
+        t = table(p)
+        t["flagged share"] = p["share"].round(3).to_numpy() if "share" in p else np.nan
+        t["vuln rank corr vs base"] = p["vuln_spearman_vs_none"].round(3).to_numpy()
+        L += [f"## Record-targeted protection ({mode})", "",
+              "Selectors: `model` = top records by predicted vulnerability g(x, y); `pos` = all positive-label "
+              "records; `posminor` = positives in a minority group (race not White, or age < 50); `random` = random "
+              "records at the same share as `model` (mean of draws); `all` = every record.", "", fmt(t), ""]
+        ref = f"record-model-{mode}"
+        others = [f"record-random-{mode}", f"record-pos-{mode}", f"record-posminor-{mode}", f"record-all-{mode}",
+                  "l2", "fewer-epochs", "dpsgd"]
+        L += [f"### Attack TPR@1%FPR at the same task AUROC as each predicted-vulnerable ({mode}) point",
+              "Same construction as the feature tables: lowest attack TPR each defense reaches without losing "
+              "more than 0.002 AUROC relative to this point.", "", fmt(matched(d, ref, others)), ""]
+        pareto_records(d, f"{title}: record-targeted protection", out / f"pareto_records_{mode}.png", mode)
+        rec_curves += [f"record-{s}-{mode}" for s in ["model", "pos", "posminor", "random", "all"]]
+    gcols = [c.split("[", 1)[1][:-1] for c in d.columns
+             if c.startswith("util_auc[") and not c.endswith("__sd") and (c.startswith("util_auc[race") or c.startswith("util_auc[age"))]
+    curves = ["l2", "fewer-epochs", "dpsgd"] + [c for c in rec_curves if c in set(d.curve)]
+    feat = sorted(c for c in d.curve.unique() if c.startswith("perturb-shap") or c.startswith("perturb-all"))
+    curves += feat
+    for target in [0.015, 0.012]:
+        L += [f"## Who pays: AUROC change to bring attack TPR@1% to ≤ {target} (chance = 0.010)", "",
+              "For each defense, its most accurate setting that reaches the target; Δ is task AUROC minus the base "
+              "model's, overall and per group (negative = worse).", "",
+              fmt(cost_to_reach(d, curves, target, gcols)), ""]
+
     focus = d[d.family.isin(["none", "l2", "fewer-epochs", "dpsgd"])
+              | d.name.str.match(r"rec-(model|pos|all)_(clip0\.3|smooth0\.3)$")
               | d.name.str.match(r"(shap|rarity)_k\d+_noise[12]$") | d.name.str.match(r"all_k\d+_noise1$")]
     for attr in ["race", "sex", "age"]:
         gs = group_values(d, attr)

@@ -48,8 +48,10 @@ def _fit_predict(Xpool, ypool, train_idx, Xtest, enc, defense, seed):
     Xtr = Xpool.iloc[train_idx]
     if pert is not None:
         Xtr = pert.train(Xtr, np.random.default_rng(100_003 * (seed + 1)))
+    flags = defense.flags[train_idx] if defense.flags is not None else None
     model = train_mlp(enc.transform(Xtr), ypool[train_idx], seed, epochs=defense.epochs,
-                      weight_decay=defense.weight_decay, epsilon=defense.epsilon)
+                      weight_decay=defense.weight_decay, epsilon=defense.epsilon,
+                      flags=flags, clip_norm=defense.clip_norm, smooth=defense.smooth)
     Xq, Xt = (pert.infer(Xpool), pert.infer(Xtest)) if pert is not None else (Xpool, Xtest)
     return logits(model, enc.transform(Xq)), logits(model, enc.transform(Xt))
 
@@ -83,6 +85,65 @@ def utility(z_test, y_test, gmasks):
     return out
 
 
+def record_flags(args, vmodel, X_ev, y_ev, groups_ev, seed):
+    """Which evaluation-pool records get record-targeted protection. Each selector except
+    `posminor` and `all` flags the same share of records: the outcome prevalence. Every
+    selector is a fixed function of (features, label, group), so it is applied identically
+    when the attacker trains shadow models."""
+    n = len(y_ev)
+    q = int(round(y_ev.mean() * n))
+    out = {}
+    score = vmodel.predict(X_ev, y_ev)
+    out["model"] = np.zeros(n, bool)
+    out["model"][np.argsort(-score)[:q]] = True
+    out["pos"] = y_ev == 1
+    race, age = groups_ev["race"].to_numpy(), groups_ev["age"].to_numpy()
+    minority = ((race != "White") & (race != UNKNOWN)) | (age == "<50")
+    out["posminor"] = (y_ev == 1) & minority
+    for r in range(args.random_draws):
+        f = np.zeros(n, bool)
+        f[np.random.default_rng(5000 + 17 * seed + r).permutation(n)[:q]] = True
+        out[f"random{r}"] = f
+    out["all"] = np.ones(n, bool)
+    return out
+
+
+def build_record_defenses(args, flags):
+    base = dict(weight_decay=args.base_wd, epochs=args.base_epochs)
+    defs = []
+    for sel, f in flags.items():
+        fam = "record-random" if sel.startswith("random") else f"record-{sel}"
+        share = float(f.mean())
+        for c in args.clip:
+            defs.append(Defense(f"rec-{sel}_clip{c:g}", fam, **base, flags=f, clip_norm=c,
+                                params={"selector": sel, "mode": "clip", "strength": 1 / c, "share": share}))
+        for a in args.smooth:
+            defs.append(Defense(f"rec-{sel}_smooth{a:g}", fam, **base, flags=f, smooth=a,
+                                params={"selector": sel, "mode": "smooth", "strength": a, "share": share}))
+    return defs
+
+
+def select_epochs(args, X, y, enc, candidates, jobs):
+    """Choose the base model's epoch count on a validation split of the attribution pool:
+    half trains, half validates, 3 seeds per candidate."""
+    import torch  # noqa: F401
+    rng = np.random.default_rng(args.seed + 99)
+    idx = rng.permutation(len(y))
+    tr, va = idx[: len(y) // 2], idx[len(y) // 2:]
+
+    def score(e, s):
+        import torch as T
+
+        from mir.train import logits, train_mlp
+        T.set_num_threads(1)
+        m = train_mlp(enc.transform(X.iloc[tr]), y[tr], s, epochs=e, weight_decay=args.base_wd)
+        return e, roc_auc_score(y[va], logits(m, enc.transform(X.iloc[va])))
+
+    res = Parallel(n_jobs=jobs)(delayed(score)(e, s) for e in candidates for s in range(3))
+    by = {e: float(np.mean([a for e2, a in res if e2 == e])) for e in candidates}
+    return max(by, key=by.get), by
+
+
 def build_defenses(args, X_ref, num_cols, rankings):
     """Every defense except DP-SGD starts from the base training recipe (--base-wd,
     --base-epochs) and changes one thing: weight decay, epoch count, or feature perturbation."""
@@ -102,7 +163,7 @@ def build_defenses(args, X_ref, num_cols, rankings):
         for r in range(args.random_draws):  # several random subsets, so one lucky draw can't decide it
             selectors[(f"random{r}", k)] = list(np.random.default_rng(1000 + 37 * k + r).permutation(cols)[:k])
     selectors[("all", len(cols))] = cols
-    for mode in args.modes:
+    for mode in ([] if args.no_features else args.modes):
         for (sel, _), feats in selectors.items():
             for s in args.strengths:
                 k = len(feats)
@@ -130,6 +191,13 @@ def main():
     ap.add_argument("--random-draws", type=int, default=5)
     ap.add_argument("--base-wd", type=float, default=0.0, help="weight decay for `none` and perturbation defenses")
     ap.add_argument("--base-epochs", type=int, default=40, help="epochs for `none` and perturbation defenses")
+    ap.add_argument("--select-epochs", type=lambda s: [int(x) for x in s.split(",") if x], default=[],
+                    help="if given, choose --base-epochs from these on a validation split of the attr pool")
+    ap.add_argument("--clip", type=lambda s: [float(x) for x in s.split(",") if x], default=[],
+                    help="per-record gradient-norm caps for record-targeted clipping (empty: skip)")
+    ap.add_argument("--smooth", type=lambda s: [float(x) for x in s.split(",") if x], default=[],
+                    help="label-smoothing amounts for record-targeted smoothing (empty: skip)")
+    ap.add_argument("--no-features", action="store_true", help="skip feature-perturbation defenses")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=12)
     ap.add_argument("--out", default=str(ROOT / "results"))
@@ -160,6 +228,14 @@ def main():
 
     # ---- attribution phase -------------------------------------------------------------
     X_attr, y_attr = ds.X.iloc[attr].reset_index(drop=True), ds.y[attr]
+    if args.select_epochs:
+        args.base_epochs, by = select_epochs(args, X_attr, y_attr, enc, args.select_epochs, args.jobs)
+        log("validation AUROC by epochs: " + ", ".join(f"{e}: {a:.3f}" for e, a in by.items())
+            + f" -> base epochs {args.base_epochs}")
+        args.epoch_selection = by
+        # the fewer-epochs sweep should not duplicate the base model
+        args.epochs = [e for e in args.epochs if e != args.base_epochs]
+        json.dump(vars(args), open(out / "args.json", "w"), indent=2, default=str)
     mem_attr = half_masks(args.attr_models, args.pool, rng)
     log("attribution phase: training undefended population on attr pool")
     base_def = Defense("none", "none", weight_decay=args.base_wd, epochs=args.base_epochs)
@@ -181,6 +257,13 @@ def main():
     g_ev = group_masks(ds.groups.iloc[ev].reset_index(drop=True))
     mem_ev = half_masks(args.models, args.pool, rng)
     defenses = build_defenses(args, X_attr, ds.num_cols, rankings)
+    if args.clip or args.smooth:
+        vmodel = attribution.VulnerabilityModel(ds.cat_cols, seed=args.seed).fit(X_attr, v_attr, y_attr)
+        flags = record_flags(args, vmodel, X_ev, y_ev, ds.groups.iloc[ev].reset_index(drop=True), args.seed)
+        for sel, f in flags.items():
+            log(f"  record selector {sel}: {f.mean():.3f} of eval pool flagged, "
+                f"{(f & (y_ev == 1)).sum() / max(1, f.sum()):.2f} positive")
+        defenses += build_record_defenses(args, flags)
     log(f"evaluation phase: {len(defenses)} defenses x {args.models} models")
 
     rows, vulns = [], {}

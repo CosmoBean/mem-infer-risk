@@ -68,3 +68,33 @@ def random_ranking(cols, seed: int) -> pd.Series:
     rng = np.random.default_rng(seed)
     order = rng.permutation(list(cols))
     return pd.Series(np.arange(len(order), 0, -1, dtype=float), index=order)
+
+
+class VulnerabilityModel:
+    """g(x, y) ~ per-record vulnerability, used to flag records for record-targeted protection.
+
+    Fit on the attribution pool and applied to other pools, so categorical codes come from
+    the fitting data (unseen categories map to -1)."""
+
+    def __init__(self, cat_cols, seed: int = 0):
+        self.cat_cols, self.seed = list(cat_cols), seed
+
+    def _frame(self, X: pd.DataFrame, y: np.ndarray) -> pd.DataFrame:
+        X = X.copy()
+        for c in self.cat_cols:
+            X[c] = pd.Categorical(X[c].astype(str), categories=self.cats[c]).codes.astype(float)
+        X = X.astype(float)
+        X[LABEL] = y.astype(float)
+        return X
+
+    def fit(self, X: pd.DataFrame, v: np.ndarray, y: np.ndarray):
+        from xgboost import XGBRegressor
+        self.cats = {c: sorted(X[c].astype(str).unique()) for c in self.cat_cols}
+        ok = np.isfinite(v)
+        self.g = XGBRegressor(n_estimators=400, max_depth=4, learning_rate=0.03, subsample=0.8,
+                              colsample_bytree=0.8, min_child_weight=5, random_state=self.seed, n_jobs=4)
+        self.g.fit(self._frame(X, y)[ok], v[ok])
+        return self
+
+    def predict(self, X: pd.DataFrame, y: np.ndarray) -> np.ndarray:
+        return self.g.predict(self._frame(X, y))

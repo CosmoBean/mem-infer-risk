@@ -84,9 +84,13 @@ def build_perturbation(X_ref: pd.DataFrame, features, num_cols, mode: str, stren
 @dataclass
 class Defense:
     name: str
-    family: str  # none | l2 | early | dpsgd | perturb-<selector>
+    family: str  # none | l2 | fewer-epochs | dpsgd | perturb-<selector> | record-<selector>
     perturbation: Perturbation | None = None
     weight_decay: float = 0.0
     epsilon: float | None = None
     epochs: int | None = None
     params: dict = field(default_factory=dict)
+    # record-targeted protection: flags over the evaluation pool, and how flagged records are protected
+    flags: np.ndarray | None = None
+    clip_norm: float | None = None
+    smooth: float = 0.0
