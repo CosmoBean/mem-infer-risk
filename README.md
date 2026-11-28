@@ -4,7 +4,14 @@ Membership inference risk in clinical prediction: which features drive leakage, 
 protecting only those help, and who pays for it in accuracy. Course project for
 18-813 / 19-746 (see `18813-Project Proposal (revised).md`).
 
-**Current results and recommended direction: [FINDINGS.md](FINDINGS.md).**
+**Current results: [FINDINGS.md](FINDINGS.md).** This branch follows the changed proposal, `18813-Project Proposal (exposure study).md`: who is exposed, feature- vs record-level attribution, and targeted vs uniform protection with per-group cost.
+
+The exposure-study grid picks epochs on validation and adds record-targeted defenses. Use `--clip`, `--smooth` and `--select-epochs` to enable them:
+
+```bash
+scripts/run_grid_v4.sh val      # 10k-patient pools
+scripts/run_grid_v4.sh small    # 3k-patient pools
+```
 
 ## Setup
 

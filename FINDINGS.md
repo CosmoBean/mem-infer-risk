@@ -1,4 +1,75 @@
-# Findings: does SHAP-targeted feature perturbation reduce membership inference risk?
+# Findings
+
+This file has two parts:
+
+- [Part A](#part-a-exposure-study-results-changed-proposal) covers the changed proposal, `18813-Project Proposal (exposure study).md`. Its results are in `results/*_v4{val,small}`, produced by `scripts/run_grid_v4.sh`.
+- [Part B](#part-b-feature-targeted-perturbation-revised-proposal) is the earlier analysis of the revised proposal (`results/*_v3*`). It answers RQ1 and RQ2 and is kept unchanged below.
+
+## Part A: exposure-study results (changed proposal)
+
+Status as of 2026-11-28. The grid covers both datasets × 2 cohort sizes × 3 seeds:
+
+- **val:** 10k-patient pools, about 5k training patients per model.
+- **small:** 3k-patient pools, about 1.5k training patients per model.
+
+Each configuration was attacked with 16 models. Values are means over seeds. The base model's epoch count is now picked on a validation split of the attribution pool: 3 or 5 epochs depending on dataset and seed.
+
+### TL;DR
+
+1. **H3 is not supported. Protecting only the records predicted to be most vulnerable does not beat uniform defenses.** It was tested two ways: clipping the per-record gradient norm (no noise), and label smoothing.
+   - **Clipping:** at matched AUROC, record-targeted clipping is never better than L2 weight decay in any of the four dataset × cohort cells.
+   - **Learned selector vs simpler rules:** on WiDS, flagging records with the learned vulnerability model beats clipping all positives or clipping every record by 0.001–0.004 TPR. Example: at AUROC 0.821 on WiDS with a 10k pool, the learned selector gets 0.012, all positives 0.016, and every record 0.013. On Diabetes it is equal or slightly worse. Either way, it stays behind L2.
+   - **Label smoothing:** targeted smoothing has no effect on the attack. Smoothing every record, or a random subset, *increases* leakage, up to TPR 0.070 vs 0.029 on WiDS-small.
+2. **Why, in one line: the records that leak are the records that teach.** The vulnerability model's top 9% of records are 93–99% positive-outcome patients. Suppressing what the model learns from them suppresses learning of the task itself. Protection cannot be concentrated on them without paying in AUROC, which is the privacy–utility trade-off in miniature. This also explains Part B's result: what leaks is the record's outcome, not its features.
+3. **Positives in minority groups are too few to matter for the overall attack.** That subset is 2–3% of records. Clipping only them barely moves the overall attack TPR (WiDS-small 0.028 vs 0.029). Most leaking positives are in majority groups.
+4. **Cohort size changes which uniform defense is cheapest.** The table below gives the AUROC change needed to bring attack TPR@1% to 0.012 or less (chance is 0.010), with the Other-race and White breakdown.
+
+| cell | L2 | DP-SGD | all-features noise | record-targeted clip |
+|---|---|---|---|---|
+| Diabetes, 10k pool | **−0.010** (Other +0.006, White −0.011) | −0.025 | −0.022 | −0.026 |
+| Diabetes, 3k pool | −0.025 (Other +0.009, White −0.022) | −0.053 | −0.026 | −0.050 (all records: **−0.011**) |
+| WiDS, 10k pool | **−0.004** (Other −0.006, White −0.004) | −0.034 | −0.025 | −0.048 |
+| WiDS, 3k pool | −0.060 (Other −0.082, White −0.057) | −0.092 (Other −0.127, White −0.087) | **−0.039** (Other −0.047, White −0.038) | not reached (lowest TPR 0.013) |
+
+   With moderate cohorts, L2 is nearly free. With a small cohort, every defense costs a lot. On WiDS the cheapest option is training-time noise on all features. Clipping every record (no noise) is cheapest on Diabetes.
+5. **Who pays (RQ3):** on WiDS-small, every defense costs the Other-race group more AUROC than White patients.
+   - DP-SGD: 1.46× as much (−0.127 vs −0.087).
+   - L2: 1.44×.
+   - All-features noise: 1.24×.
+
+   So the disparity is not unique to DP. The defense with the smallest overall cost also has the smallest gap. On Diabetes the Other-race group does *not* pay more: L2 slightly improves its AUROC. That group has only about 30 positives pooled over 3 seeds in the 3k Diabetes setting, so treat per-group Δ for it as noisy.
+6. **Extending the L2 grid changes an earlier claim.** Part B said L2 cannot reach chance on WiDS-small. With wd = 0.3 it does: TPR 0.011 at AUROC 0.783, a cost of −0.060. That is still cheaper than DP-SGD at ε = 8 (−0.092).
+
+### What this means for the report
+
+- **RQ1** (who is exposed): answered in Part B. Positive-outcome patients are about 10× more exposed, and positives in small groups more so.
+- **RQ2** (where leakage comes from): the outcome label and the record, not features. SHAP feature targeting fails (Part B).
+- **RQ3** (targeted vs uniform):
+  - Targeting fails at both granularities, and for the same reason: the leaking signal is the task signal.
+  - The best protection is cheap uniform regularization when cohorts are moderate.
+  - In small cohorts, some protection cost is unavoidable and lands harder on the Other-race group under every defense. The least costly defense also has the smallest gap.
+
+This is a coherent negative-plus-explanation result that answers all three proposal questions. The submitted proposal's SHAP idea is tested, fails, and the study explains why.
+
+### Caveats specific to Part A
+
+- **Epoch counts vary by seed.** Validation picks 3 or 5 epochs depending on the seed, so "base model" means the validated model for that seed. Some seeds' epochs sweep therefore includes the other count.
+- **Clipping hyperparameters:** the clipping norms (1, 0.3, 0.1, 0.03) were not tuned per dataset. Larger norms might give a gentler curve, but at C = 1 targeted clipping is already no better than L2.
+- **Smoothing increases leakage.** We report this, but did not investigate the mechanism. A likely cause: smoothed targets make a member's confidence pattern *more* distinctive relative to the shadow distribution.
+- **Same attack as Part B:** LiRA with global variance and 16 models.
+
+### Reproduce
+
+```bash
+scripts/run_grid_v4.sh val && scripts/run_grid_v4.sh small     # ~40 min total on an M4 Pro
+```
+
+Summaries: `results/<dataset>_v4{val,small}/summary.md`. The record-targeted sections and the "Who pays" tables are new. The plots are `pareto_records_{clip,smooth}.png`.
+
+---
+
+## Part B: feature-targeted perturbation (revised proposal)
+
 
 Status as of 2026-11-28. Every number comes from `results/` (regenerate with `scripts/run_grid.sh` and `scripts/analyze.py`). Unless stated otherwise, values are means over 3 seeds, each seed with 16 attacked models.
 
