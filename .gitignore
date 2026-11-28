@@ -1,0 +1,7 @@
+data/
+.DS_Store
+.venv/
+results/
+__pycache__/
+logs/
+proposal-reviews.md
